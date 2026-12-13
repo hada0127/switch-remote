@@ -67,3 +67,11 @@ $ctl controller reconnect                     # reattach Pi USB gadget
 - Snapshots are written to `~/Library/Application Support/switch-remote/agent/snapshots/snap-<seq>-<width>-<random>.png` (0600, one file per request, newest 20 kept). `--out FILE` copies one elsewhere through a temporary file and an atomic rename; it never deletes first and refuses directories. A frame older than 2 s is `no_frame`.
 - `switchctl mcp` is an MCP stdio server (protocol version 2025-06-18 only; no JSON-RPC batches) with tools `switch_status`, `switch_snapshot` (PNG image content, default 960 px wide), `switch_press`, `switch_input`, `switch_release`, `switch_controller_disconnect`, `switch_controller_reconnect`, and `switch_source`. In MCP, `switch_press`/`switch_input` return as soon as the hold starts (`wait` defaults to false) so `switch_release` stays responsive; pass `wait: true` to block for hold + gap. Register it with your MCP client as the command `<repo>/macOS/.build/release/switchctl mcp`.
 - Times in responses (`until`, `forwardedAt`, `arrivedAt`, `now`) are the Mac's `systemUptime` seconds.
+
+### In-memory frames for local clients
+
+Send `{"v":1,"cmd":"frame","args":{"maxWidth":1280}}` followed by a newline on
+a dedicated agent socket. Read a JSON line first. On success, read exactly
+`result.byteCount` PNG bytes before the server closes the connection. Discard
+incomplete data. On error, close the connection after reading the JSON error.
+The width limits and busy response match `snapshot`. Only `snapshot` creates files.

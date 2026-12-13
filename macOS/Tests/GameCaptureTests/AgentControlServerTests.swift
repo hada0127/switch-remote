@@ -174,6 +174,30 @@ final class AgentControlServerTests: XCTestCase {
         try AgentClient.request(cmd, args: args, socket: socketPath, timeout: 5)
     }
 
+    func testFrameIsOneShotAndNeverWritesSnapshots() throws {
+        let fake = FakeAgentHost()
+        let server = try server(fake); defer { server.stop() }
+        XCTAssertEqual(errorCode(try request("frame")), "no_frame")
+        XCTAssertEqual(errorCode(try request("frame", ["maxWidth": 1])), "bad_request")
+        fake.frame = Self.bgra(width: 1280, height: 720)
+        let fd = connected(); defer { close(fd) }
+        let line = AgentJSON.line(["v": 1, "cmd": "frame", "args": ["maxWidth": 640]])
+        XCTAssertEqual(line.withUnsafeBytes { send(fd, $0.baseAddress!, line.count, 0) }, line.count)
+        var bytes = Data(), buf = [UInt8](repeating: 0, count: 1024)
+        while true {
+            let n = recv(fd, &buf, buf.count, 0)
+            if n <= 0 { XCTAssertEqual(n, 0); break }
+            bytes.append(contentsOf: buf.prefix(n))
+        }
+        let end = try XCTUnwrap(bytes.firstIndex(of: 10))
+        let header = try XCTUnwrap(AgentJSON.object(Data(bytes[..<end]))?["result"] as? [String: Any])
+        let png = Data(bytes.dropFirst(end + 1))
+        XCTAssertEqual(header["byteCount"] as? Int, png.count)
+        XCTAssertEqual(NSImage(data: png)?.size.width, 640)
+        XCTAssertTrue(try FileManager.default.contentsOfDirectory(atPath: snapshots.path).isEmpty)
+        XCTAssertEqual(server.pendingHostTaskCount, 0)
+    }
+
     func testPermissionsAndRoundTrips() throws {
         let fake = FakeAgentHost(); fake.frame = Self.bgra(width: 1920, height: 1080)
         let server = try server(fake); defer { server.stop() }

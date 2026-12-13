@@ -288,7 +288,7 @@ final class AgentControlServer: @unchecked Sendable {
                 reply(client, id: id, .failure(AgentError(.badRequest, "source must be none, gamepad or moonlight"))); return
             }
             onHost(client, id: id) { host.source(source) }
-        case "snapshot":
+        case "snapshot", "frame":
             var maxWidth = AgentProtocol.defaultSnapshotWidth
             if let raw = args["maxWidth"] {
                 guard let value = AgentJSON.integer(raw), AgentProtocol.snapshotWidthRange.contains(value) else {
@@ -296,13 +296,13 @@ final class AgentControlServer: @unchecked Sendable {
                 }
                 maxWidth = value
             }
-            snapshot(client, id: id, maxWidth: maxWidth)
+            snapshot(client, id: id, maxWidth: maxWidth, stream: cmd == "frame")
         default:
-            reply(client, id: id, .failure(AgentError(.unknownCommand, "unknown command; use status, snapshot, input, release, controller or source")))
+            reply(client, id: id, .failure(AgentError(.unknownCommand, "unknown command; use status, frame, snapshot, input, release, controller or source")))
         }
     }
 
-    private func snapshot(_ client: Client, id: Any?, maxWidth: Int) {
+    private func snapshot(_ client: Client, id: Any?, maxWidth: Int, stream: Bool) {
         guard !encoding else { reply(client, id: id, .failure(AgentError(.busy, "a snapshot is already being encoded"))); return }
         guard begin(client, id: id) else { return }
         encoding = true
@@ -316,6 +316,10 @@ final class AgentControlServer: @unchecked Sendable {
                 case .success(let frame):
                     do {
                         let png = try FrameTap.png(frame.buffer, maxWidth: maxWidth)
+                        if stream {
+                            queue.async { [self] in streamFrame(png.data, to: client, id: id) }
+                            return
+                        }
                         // Unique per request: a later request for the same frame never replaces a returned file.
                         let url = directory.appendingPathComponent("snap-\(frame.seq)-\(png.width)-\(UUID().uuidString.prefix(8).lowercased()).png")
                         try Self.writePrivate(png.data, to: url)
@@ -331,6 +335,34 @@ final class AgentControlServer: @unchecked Sendable {
                 queue.async { [self] in
                     encoding = false
                     finish(client, id: id, boxed.value)
+                }
+            }
+        }
+    }
+
+    // One-shot frame: a JSON header, then exactly byteCount PNG bytes and EOF.
+    // Hand off the duplicate before retiring the read source. A slow consumer must
+    // neither block controller input nor accumulate a queue of retained frames.
+    private func streamFrame(_ data: Data, to client: Client, id: Any?) {
+        pendingHostTasks -= 1
+        guard !client.closed else { encoding = false; return }
+        let fd = fcntl(client.fd, F_DUPFD_CLOEXEC, 0)
+        guard fd >= 0 else { encoding = false; closeClient(client); return }
+        closeClient(client)
+        let header = AgentJSON.line(AgentJSON.success(id: id, result: ["byteCount": data.count]))
+        encodeQueue.async { [self] in
+            defer {
+                close(fd)
+                queue.async { [self] in encoding = false }
+            }
+            let deadline = ProcessInfo.processInfo.systemUptime + 2
+            for bytes in [header, data] {
+                var offset = 0
+                while offset < bytes.count {
+                    guard ProcessInfo.processInfo.systemUptime < deadline else { return }
+                    let n = bytes.withUnsafeBytes { send(fd, $0.baseAddress! + offset, bytes.count - offset, 0) }
+                    guard n > 0 else { return }
+                    offset += n
                 }
             }
         }
