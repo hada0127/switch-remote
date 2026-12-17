@@ -7,6 +7,23 @@ import CoreVideo
 @testable import GameCapture
 
 final class EffectsTests: XCTestCase {
+    func testSDRByteBaseline() throws {
+        let cases: [(String, EffectSettings, Bool, Bool)] = [
+            ("original", EffectSettings(), false, false),
+            ("defaultCRT", .defaultCRT, false, false),
+            ("maskBands", EffectSettings(horizontal: 0.4, vertical: 0.2, crt: true, mask: 0.4), true, false),
+            ("bloom", EffectSettings(crt: true, glow: 0.4, glowRadius: 12), false, true),
+            ("antiAliasing", EffectSettings(antiAliasing: 0.7), false, false)
+        ]
+        let baseline: [String: UInt64] = ["original": 0x393a73d0579fba25, "defaultCRT": 0xa8c28026d49e5ddd,
+            "maskBands": 0xaacba04ccf7700ba, "bloom": 0x7b81e7c532949de1, "antiAliasing": 0xf83ea0b06525bf0b]
+        for (name, settings, solid, spot) in cases {
+            let bytes = try render(settings, solid: solid, spot: spot ? 240 : nil, diagonal: !solid && !spot)
+            let hash = bytes.reduce(UInt64(14695981039346656037)) { ($0 ^ UInt64($1)) &* 1099511628211 }
+            print("SDR_BASELINE \(name) \(String(hash, radix: 16))")
+            XCTAssertEqual(hash, baseline[name], "SDR bytes changed for \(name)")
+        }
+    }
     @MainActor func testUserPresetRoundTripUpdateAndDelete() async throws {
         let name = "GameCaptureTests.\(UUID())"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: name))
@@ -109,6 +126,142 @@ final class EffectsTests: XCTestCase {
         XCTAssertEqual(value.curvature, 0.3)
         XCTAssertEqual(value.glow, 0.5)
         XCTAssertEqual(value.horizontalWidth, 2)
+    }
+    @MainActor func testHDRPresetAndLegacyPersistence() throws {
+        let ids = EffectsStore.builtins.map(\.id.uuidString)
+        XCTAssertEqual(ids, [1, 2, 3, 4, 6, 5, 7].map { String(format: "00000000-0000-0000-0000-%012d", $0) })
+        XCTAssertEqual(EffectsStore.builtins.last?.name, "CRT · HDR")
+        XCTAssertTrue(EffectsStore.builtins.last?.settings.hdrCRT == true)
+        let old = #"{"crt":true,"mask":0.38}"#
+        let decoded = try JSONDecoder().decode(EffectSettings.self, from: Data(old.utf8))
+        XCTAssertFalse(decoded.hdrCRT)
+        let preset = try JSONDecoder().decode(EffectPreset.self, from: Data(#"{"id":"11111111-1111-1111-1111-111111111111","name":"Old","settings":{"crt":true}}"#.utf8))
+        XCTAssertFalse(preset.settings.hdrCRT)
+        var hdr = EffectsStore.builtins.last!.settings
+        hdr.beamMin = .nan; hdr.beamMax = 0.1; hdr.hdrMask = .infinity; hdr.hdrPeakCap = -4; hdr.virtualLines = 123
+        let normal = hdr.normalized
+        XCTAssertEqual(normal.beamMin, 0.25)
+        XCTAssertEqual(normal.beamMax, 0.25)
+        XCTAssertEqual(normal.hdrMask, 1)
+        XCTAssertEqual(normal.hdrPeakCap, 1)
+        XCTAssertEqual(normal.virtualLines, 240)
+        let roundTrip = try JSONDecoder().decode(EffectSettings.self, from: JSONEncoder().encode(normal))
+        XCTAssertEqual(roundTrip.normalized, normal)
+    }
+    private func renderHDR(_ settings: EffectSettings, width: Int = 96, height: Int = 96, sourceSize: Int = 96,
+                           transform: SIMD4<Float> = SIMD4(1, 1, 0, 0), headroom: Float = 6, sourceValue: UInt8 = 128) throws -> [Float] {
+        let renderer = try VideoRenderer()
+        let attrs = [kCVPixelBufferMetalCompatibilityKey: true, kCVPixelBufferIOSurfacePropertiesKey: [:]] as CFDictionary
+        var buffer: CVPixelBuffer?
+        XCTAssertEqual(CVPixelBufferCreate(nil, sourceSize, sourceSize, kCVPixelFormatType_32BGRA, attrs, &buffer), kCVReturnSuccess)
+        let pixel = try XCTUnwrap(buffer)
+        CVPixelBufferLockBaseAddress(pixel, [])
+        let base = CVPixelBufferGetBaseAddress(pixel)!.assumingMemoryBound(to: UInt8.self)
+        for y in 0..<sourceSize {
+            let row = base.advanced(by: y * CVPixelBufferGetBytesPerRow(pixel))
+            for x in 0..<sourceSize { for c in 0..<3 { row[x*4+c] = sourceValue }; row[x*4+3] = 255 }
+        }
+        CVPixelBufferUnlockBaseAddress(pixel, [])
+        let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
+        descriptor.storageMode = .shared; descriptor.usage = [.renderTarget, .shaderRead]
+        let texture = try XCTUnwrap(renderer.device.makeTexture(descriptor: descriptor))
+        let command = try XCTUnwrap(renderer.device.makeCommandQueue()?.makeCommandBuffer())
+        try renderer.encodeFrame(pixel, into: texture, settings: settings, command: command, displayTransform: transform, headroom: headroom)
+        command.commit(); command.waitUntilCompleted()
+        XCTAssertEqual(command.status, .completed, command.error?.localizedDescription ?? "")
+        var bits = [UInt16](repeating: 0, count: width*height*4)
+        bits.withUnsafeMutableBytes { texture.getBytes($0.baseAddress!, bytesPerRow: width*8, from: MTLRegionMake2D(0, 0, width, height), mipmapLevel: 0) }
+        return bits.map { Float(Float16(bitPattern: $0)) }
+    }
+    func testHDRHeadroomMaskAndFallback() throws {
+        var s = EffectSettings(crt: true, curvature: 0, glow: 0, vignette: 0, hdrCRT: true)
+        let full = try renderHDR(s, width: 240, height: 240, headroom: 6)
+        let low = try renderHDR(s, width: 240, height: 240, headroom: 1)
+        XCTAssertTrue(full.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 6.01 })
+        XCTAssertTrue(low.allSatisfy { $0.isFinite && $0 >= 0 && $0 <= 1.001 })
+        XCTAssertGreaterThan(try renderHDR(s, headroom: 6, sourceValue: 255).max()!, 1)
+        func mean(_ pixels: [Float]) -> Float { stride(from: 0, to: pixels.count, by: 4).reduce(0) { $0 + pixels[$1] } / Float(pixels.count / 4) }
+        let inputLinear = powf((128.0 / 255.0 + 0.055) / 1.055, 2.4)
+        // Midpoint sigma is wider than the width chosen for linear mid-gray; measured mean is about 12% low.
+        XCTAssertEqual(mean(full), inputLinear, accuracy: 0.03)
+        XCTAssertLessThan(mean(low), inputLinear)
+        s.hdrBGR = true
+        let bgr = try renderHDR(s, width: 240, height: 240, headroom: 6)
+        XCTAssertGreaterThan(full[0], bgr[0])
+        XCTAssertLessThan(full[2], bgr[2])
+    }
+    func testHDRMaskUsesPanelPixelCoverage() throws {
+        for (footprint, stripe) in [(Float(0.75), Double(2)), (Float(1), Double(1))] {
+            var settings = EffectSettings(crt: true, curvature: 0, glow: 0, vignette: 0, hdrCRT: true, hdrPeakCap: 1)
+            let transform = SIMD4(footprint, footprint, 0.35, 0.2)
+            let masked = try renderHDR(settings, transform: transform)
+            settings.hdrMask = 0
+            let plain = try renderHDR(settings, transform: transform)
+            for x in 0..<24 {
+                let i = (48*96+x)*4
+                let center = (Double(x)+0.5)*Double(footprint)+0.35
+                for channel in 0..<3 {
+                    let shift = Double(channel)*stripe
+                    var covered = 0
+                    for sample in 0..<1000 {
+                        let position = center + (Double(sample)+0.5)*Double(footprint)/1000 - Double(footprint)/2 - shift
+                        let phase = position - floor(position/(3*stripe))*(3*stripe)
+                        if phase < stripe { covered += 1 }
+                    }
+                    XCTAssertEqual(masked[i+channel]/plain[i+channel], Float(covered)/1000, accuracy: 0.015)
+                }
+            }
+        }
+    }
+    func testHDRBeamCountFollowsVirtualRows() throws {
+        for (lines, size) in [(224, 720), (240, 720), (480, 1080)] {
+            var settings = EffectSettings(crt: true, curvature: 0, glow: 0, vignette: 0, hdrCRT: true, hdrMask: 0, hdrPeakCap: 1)
+            settings.virtualLines = lines
+            settings.beamMin = 0.15
+            settings.beamMax = 0.15
+            let pixels = try renderHDR(settings, width: size, height: size, sourceSize: size)
+            let column = size/2
+            let peaks = (1..<(size-1)).filter { y in
+                let value = pixels[(y*size+column)*4]
+                return value > pixels[((y-1)*size+column)*4] && value >= pixels[((y+1)*size+column)*4]
+            }.count
+            XCTAssertEqual(peaks, lines, accuracy: 3, "Beam count must follow virtual rows for \(size)p input")
+        }
+    }
+    func testHDRGaussianMatchesIndependentCPUIntegral() throws {
+        let inputLinear = pow((128.0 / 255.0 + 0.055) / 1.055, 2.4)
+        for (size, curvature, x, y) in [(64, 0.0, 32, 31), (64, 0.25, 8, 12),
+                                        (64, 0.25, 6, 30), (64, 0.25, 8, 51), (256, 0.2, 32, 90)] {
+            var settings = EffectSettings(crt: true, curvature: curvature, glow: 0, vignette: 0,
+                                          hdrCRT: true, hdrMask: 0, hdrPeakCap: 1)
+            settings.beamMin = 0.15
+            settings.beamMax = 0.15
+            let gpu = try renderHDR(settings, width: size, height: size, sourceSize: 96,
+                                    transform: SIMD4(0.75, 0.75, 0.3, 0.2))
+            let cx = 2 * (Double(x) + 0.5) / Double(size) - 1
+            let cy = 2 * (Double(y) + 0.5) / Double(size) - 1
+            let rowPosition = 120 * (cy * (1 + curvature * (cx*cx + cy*cy)) + 1)
+            let pitch = 240 / Double(size) * (1 + curvature * (cx*cx + 3*cy*cy))
+            let firstRow = Int(floor(rowPosition))
+            var expected = 0.0
+            for row in (firstRow-1)...(firstRow+1) where row >= 0 && row < 240 {
+                let center = Double(row) + 0.5
+                let integral = (0..<4096).reduce(0.0) { sum, step in
+                    let position = rowPosition + pitch * ((Double(step) + 0.5) / 4096 - 0.5)
+                    let distance = (position - center) / 0.15
+                    return sum + exp(-0.5 * distance * distance) / 4096
+                }
+                expected += integral * inputLinear
+            }
+            XCTAssertEqual(Double(gpu[(y*size+x)*4]), expected, accuracy: 0.006,
+                           "Gaussian integral at \(size) px, curvature \(curvature), x=\(x), y=\(y)")
+        }
+        var settings = EffectSettings(crt: true, curvature: 0.25, glow: 0, vignette: 0,
+                                      hdrCRT: true, hdrMask: 0, hdrPeakCap: 1)
+        settings.beamMin = 0.15; settings.beamMax = 0.15
+        let scaled = try renderHDR(settings, width: 64, height: 64, transform: SIMD4(0.75, 0.75, 0.3, 0.2))
+        let native = try renderHDR(settings, width: 64, height: 64, transform: SIMD4(1, 1, 0.3, 0.2))
+        XCTAssertEqual(scaled, native, "Beam integration must remain stable across panel footprints")
     }
     func testHadaSansLoadsFromAppBundle() throws {
         let font = AppFonts.native(14)

@@ -97,3 +97,66 @@ fragment float4 screenFragment(Vertex in [[stage_in]], texture2d<float> source [
     color *= lineAttenuation * maskMean + maskChroma * meanLines;
     return float4(clamp(color,0.0,1.0),1.0);
 }
+
+struct HDRParameters { float4 beam; float4 output; };
+float erfApprox(float x) {
+    float t = 1.0 / (1.0 + 0.3275911 * abs(x));
+    float polynomial = (((((1.061405429 * t - 1.453152027) * t) + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t;
+    return copysign(1.0 - polynomial * exp(-x*x), x);
+}
+float gaussianCoverage(float center, float footprint, float sigma) {
+    float divisor = sigma * 1.41421356237;
+    float low = (center - footprint * 0.5) / divisor;
+    float high = (center + footprint * 0.5) / divisor;
+    return sigma * 1.25331413732 * (erfApprox(high) - erfApprox(low)) / footprint;
+}
+fragment float4 hdrFragment(Vertex in [[stage_in]], texture2d<float> source [[texture(0)]], texture2d<float> bloom [[texture(1)]], texture2d<float> softened [[texture(2)]], constant Parameters& p [[buffer(0)]], constant HDRParameters& h [[buffer(1)]]) {
+    constexpr sampler linearSampler(coord::normalized, address::clamp_to_edge, filter::linear);
+    float2 sourceSize = p.sizes.xy, outputSize = p.sizes.zw;
+    float fit = min(outputSize.x/sourceSize.x, outputSize.y/sourceSize.y);
+    float2 imageSize = sourceSize * fit;
+    float2 uv = (in.position.xy - (outputSize-imageSize)*0.5) / imageSize;
+    if (any(uv < 0.0) || any(uv > 1.0)) return float4(0,0,0,1);
+    float2 centered = uv*2.0-1.0;
+    uv = (centered * (1.0 + p.crt.y * dot(centered,centered)) + 1.0) * 0.5;
+    if (any(uv < 0.0) || any(uv > 1.0)) return float4(0,0,0,1);
+    float lines = h.beam.x;
+    float rowPosition = uv.y * lines;
+    float firstRow = floor(rowPosition);
+    float pixelPitch = max(0.0001, abs(lines / imageSize.y * (1.0 + p.crt.y * (centered.x*centered.x + 3.0*centered.y*centered.y))));
+    float3 color = float3(0);
+    float beamSum = 0;
+    for (int i = -1; i <= 1; i++) {
+        float row = firstRow + float(i);
+        if (row < 0 || row >= lines) continue;
+        float2 sampleUV = float2(uv.x, 1.0 - (row + 0.5) / lines);
+        if (p.extra.y > 0.5 && fit >= 1.0 && p.crt.y == 0.0) sampleUV = sharpUV(sampleUV,imageSize,sourceSize);
+        float3 sampleColor = source.sample(linearSampler,sampleUV).rgb;
+        if (p.post.x > 0.0) sampleColor = mix(sampleColor, softened.sample(linearSampler,sampleUV).rgb, p.post.x);
+        float3 linear = toLinear(sampleColor);
+        if (p.crt.z > 0.0) {
+            float3 halo = bloom.sample(linearSampler, sampleUV).rgb;
+            linear = 1.0 - (1.0-linear) * (1.0-clamp(halo * (2.0*p.crt.z), 0.0, 1.0));
+        }
+        float luma = dot(linear, float3(0.2126,0.7152,0.0722));
+        float sigma = mix(h.beam.y, h.beam.z, clamp(luma,0.0,1.0));
+        if (h.output.w > 0.5) sigma = 0.5;
+        float weight = gaussianCoverage(rowPosition-row-0.5, pixelPitch, sigma);
+        color += linear * weight;
+        beamSum += weight;
+    }
+    if (h.output.w > 0.5 && beamSum > 1.0) color /= beamSum;
+    color *= 1.0 - p.crt.w * smoothstep(0.15,1.8,dot(centered,centered));
+    float2 footprint = max(p.display.xy, float2(0.01));
+    float stripeWidth = max(footprint.x < 1.0 ? 2.0 : 1.0, ceil(footprint.x));
+    float period = 3.0 * stripeWidth;
+    float panelX = in.position.x * footprint.x + p.display.z;
+    float maskStrength = h.beam.w * (h.output.w > 0.5 ? 0.2 : 1.0);
+    float3 coverage = float3(
+        bandCoverage(panelX, footprint.x, period, stripeWidth),
+        bandCoverage(panelX-stripeWidth, footprint.x, period, stripeWidth),
+        bandCoverage(panelX-2.0*stripeWidth, footprint.x, period, stripeWidth));
+    if (h.output.x > 0.5) coverage = coverage.bgr;
+    color *= 1.0 - maskStrength * (1.0 - coverage);
+    return float4(min(color * h.output.y, h.output.z), 1.0);
+}

@@ -42,6 +42,7 @@ Start with a preset:
 - **CRT · 기본:** the default CRT look.
 - **CRT · 기본 (세로):** the same look with vertical scanlines.
 - **CRT · 선명하게:** a lighter CRT effect.
+- **CRT · HDR:** a strong aperture-grille mask and per-line beam scanlines, brightened with HDR. Turn on HDR for the display in System Settings; without it the mask is weakened and the app shows a warning.
 - **가로 스캔라인 25% / 그리드 27%:** horizontal lines or a grid.
 
 You can change horizontal and vertical line strength, thickness, and spacing separately. CRT adds screen curvature, glow, darker edges, and an RGB mask. Antialiasing softens the game picture while leaving the scanlines and mask intact. Sharp enlargement is also available.

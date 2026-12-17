@@ -9,6 +9,7 @@ final class VideoRenderer: NSObject, MTKViewDelegate {
     let device: MTLDevice
     private let commandQueue: MTLCommandQueue
     private let pipeline: MTLRenderPipelineState
+    private let hdrPipeline: MTLRenderPipelineState
     private let brightPipeline: MTLRenderPipelineState
     private var videoBlur: MPSImageGaussianBlur?
     private var videoBlurSigma: Float = 0
@@ -18,11 +19,13 @@ final class VideoRenderer: NSObject, MTKViewDelegate {
     private var blur: MPSImageGaussianBlur?
     private var blurSigma: Float = 0
     private let outputColorSpace = CGColorSpace(name: CGColorSpace.sRGB)!
+    private let hdrColorSpace = CGColorSpace(name: CGColorSpace.extendedLinearSRGB)!
     private let context: CIContext
     private let lock = NSLock()
     private let inFlight = DispatchSemaphore(value: 1)
     private var latest: CVPixelBuffer?
     private var redrawPending = false
+    private var redrawAfterCompletion = false
     private var enabled = false
     private var displayKey: String?
     private var nativeSize: CGSize?
@@ -43,6 +46,9 @@ final class VideoRenderer: NSObject, MTKViewDelegate {
             descriptor.fragmentFunction = library.makeFunction(name: "screenFragment")
             descriptor.colorAttachments[0].pixelFormat = .bgra8Unorm
             pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+            descriptor.fragmentFunction = library.makeFunction(name: "hdrFragment")
+            descriptor.colorAttachments[0].pixelFormat = .rgba16Float
+            hdrPipeline = try device.makeRenderPipelineState(descriptor: descriptor)
             descriptor.fragmentFunction = library.makeFunction(name: "brightFragment")
             descriptor.colorAttachments[0].pixelFormat = .rgba16Float
             brightPipeline = try device.makeRenderPipelineState(descriptor: descriptor)
@@ -72,14 +78,31 @@ final class VideoRenderer: NSObject, MTKViewDelegate {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) { view.setNeedsDisplay(view.bounds) }
     func draw(in view: MTKView) {
         lock.lock(); let pixelBuffer = enabled ? latest : nil; lock.unlock()
-        guard let pixelBuffer, inFlight.wait(timeout: .now()) == .success else { return }
+        guard let pixelBuffer else { return }
+        guard inFlight.wait(timeout: .now()) == .success else {
+            lock.lock(); redrawAfterCompletion = true; lock.unlock()
+            return
+        }
+        let hdr = settings.crt && settings.hdrCRT
+        let format: MTLPixelFormat = hdr ? .rgba16Float : .bgra8Unorm
+        if view.colorPixelFormat != format {
+            view.colorPixelFormat = format
+            view.colorspace = hdr ? hdrColorSpace : outputColorSpace
+            let layer = view.layer as? CAMetalLayer
+            layer?.wantsExtendedDynamicRangeContent = hdr
+            // EDR output is composited by WindowServer; a shorter drawable queue offsets that latency.
+            layer?.maximumDrawableCount = hdr ? 2 : 3
+        }
         guard let drawable = view.currentDrawable, let command = commandQueue.makeCommandBuffer() else { inFlight.signal(); return }
-        do { try encodeFrame(pixelBuffer, into: drawable.texture, settings: settings, command: command, displayTransform: displayTransform(for: view)) }
+        let headroom = Float(view.window?.screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1)
+        do { try encodeFrame(pixelBuffer, into: drawable.texture, settings: settings, command: command, displayTransform: displayTransform(for: view), headroom: headroom) }
         catch { inFlight.signal(); onError?(error.localizedDescription); return }
         command.present(drawable)
         command.addCompletedHandler { [self, pixelBuffer] buffer in
             _ = pixelBuffer
             inFlight.signal()
+            lock.lock(); let redraw = redrawAfterCompletion; redrawAfterCompletion = false; lock.unlock()
+            if redraw { DispatchQueue.main.async { [weak self] in self?.view?.setNeedsDisplay(self?.view?.bounds ?? .zero) } }
             if buffer.status == .error { onError?(buffer.error?.localizedDescription ?? "GPU 효과 처리에 실패했습니다.") }
         }
         command.commit()
@@ -104,7 +127,12 @@ final class VideoRenderer: NSObject, MTKViewDelegate {
                      Float((screen.frame.maxY - rect.maxY) * pointScale.height))
     }
     // Shared by live preview and off-screen GPU regression tests.
-    func encodeFrame(_ pixelBuffer: CVPixelBuffer, into destination: MTLTexture, settings: EffectSettings, command: MTLCommandBuffer, displayTransform: SIMD4<Float> = SIMD4(1, 1, 0, 0)) throws {
+    func encodeFrame(_ pixelBuffer: CVPixelBuffer, into destination: MTLTexture, settings: EffectSettings, command: MTLCommandBuffer, displayTransform: SIMD4<Float> = SIMD4(1, 1, 0, 0), headroom: Float = 1) throws {
+        let s = settings.normalized
+        let hdr = s.crt && s.hdrCRT
+        guard destination.pixelFormat == (hdr ? .rgba16Float : .bgra8Unorm) else {
+            throw CaptureFailure.message("효과 모드와 출력 픽셀 형식이 일치하지 않습니다.")
+        }
         let width = CVPixelBufferGetWidth(pixelBuffer), height = CVPixelBufferGetHeight(pixelBuffer)
         if sourceTexture?.width != width || sourceTexture?.height != height {
             let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
@@ -114,7 +142,6 @@ final class VideoRenderer: NSObject, MTKViewDelegate {
         guard let texture = sourceTexture else { throw CaptureFailure.message("효과용 GPU 메모리를 할당할 수 없습니다.") }
         let image = CIImage(cvPixelBuffer: pixelBuffer)
         context.render(image, to: texture, commandBuffer: command, bounds: image.extent, colorSpace: outputColorSpace)
-        let s = settings.normalized
         if s.antiAliasing > 0 {
             if softenedTexture?.width != width || softenedTexture?.height != height {
                 let d = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .bgra8Unorm, width: width, height: height, mipmapped: false)
@@ -172,7 +199,22 @@ final class VideoRenderer: NSObject, MTKViewDelegate {
             displayTransform,
             SIMD4(Float(s.antiAliasing), 0, 0, 0)
         ]
-        encoder.setRenderPipelineState(pipeline)
+        encoder.setRenderPipelineState(hdr ? hdrPipeline : pipeline)
+        if hdr {
+            let currentHeadroom = headroom.isFinite ? max(1, headroom) : 1
+            let fallback = currentHeadroom <= 1.1
+            let effectiveMask = Float(s.hdrMask) * (fallback ? 0.2 : 1)
+            let meanMask = 1 - effectiveMask * (2.0 / 3.0)
+            // Midpoint sigma estimates average Gaussian transmission; actual width varies with pixel luminance.
+            let meanBeam = fallback ? 1 : Float((s.beamMin + s.beamMax) * 0.5 * 2.506628)
+            let neededGain = 1 / max(0.01, meanMask * meanBeam)
+            let gain = fallback ? Float(1) : min(currentHeadroom, Float(s.hdrPeakCap), neededGain)
+            let hdrUniforms: [SIMD4<Float>] = [
+                SIMD4(Float(s.virtualLines), Float(s.beamMin), Float(s.beamMax), Float(s.hdrMask)),
+                SIMD4(s.hdrBGR ? 1 : 0, gain, fallback ? 1 : currentHeadroom, fallback ? 1 : 0)
+            ]
+            hdrUniforms.withUnsafeBytes { encoder.setFragmentBytes($0.baseAddress!, length: $0.count, index: 1) }
+        }
         encoder.setFragmentTexture(texture, index: 0)
         encoder.setFragmentTexture(s.crt && s.glow > 0 ? bloomTexture : texture, index: 1)
         encoder.setFragmentTexture(s.antiAliasing > 0 ? softenedTexture : texture, index: 2)
@@ -195,8 +237,17 @@ struct ShaderPreview: NSViewRepresentable {
         view.isPaused = true; view.enableSetNeedsDisplay = true
         view.framebufferOnly = true
         view.delegate = renderer; renderer.view = view
+        NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.screenChanged), name: NSApplication.didChangeScreenParametersNotification, object: nil)
+        NotificationCenter.default.addObserver(context.coordinator, selector: #selector(Coordinator.screenChanged), name: NSWindow.didChangeScreenNotification, object: nil)
+        context.coordinator.view = view
         return view
     }
+    final class Coordinator: NSObject {
+        weak var view: MTKView?
+        @objc func screenChanged() { view?.setNeedsDisplay(view?.bounds ?? .zero) }
+        deinit { NotificationCenter.default.removeObserver(self) }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator() }
     func updateNSView(_ nsView: MTKView, context: Context) {
         renderer.settings = settings
         renderer.setEnabled(enabled)

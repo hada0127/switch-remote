@@ -16,7 +16,14 @@ struct EffectSettings: Codable, Equatable {
     var verticalGap: Double = 2
     var glowRadius: Double = 18
     var antiAliasing: Double = 0
-    enum CodingKeys: String, CodingKey { case horizontal, vertical, crt, curvature, glow, vignette, mask, sharp, horizontalWidth, horizontalGap, verticalWidth, verticalGap, glowRadius, antiAliasing }
+    var hdrCRT = false
+    var virtualLines = 240
+    var beamMin: Double = 0.25
+    var beamMax: Double = 0.38
+    var hdrMask: Double = 1
+    var hdrBGR = false
+    var hdrPeakCap: Double = 6
+    enum CodingKeys: String, CodingKey { case horizontal, vertical, crt, curvature, glow, vignette, mask, sharp, horizontalWidth, horizontalGap, verticalWidth, verticalGap, glowRadius, antiAliasing, hdrCRT, virtualLines, beamMin, beamMax, hdrMask, hdrBGR, hdrPeakCap }
     // Owner-approved CRT settings, captured for the native 0.3.0 release.
     static let defaultCRT = EffectSettings(horizontal: 0.20, vertical: 0.02, crt: true,
         curvature: 0, glow: 0.25, vignette: 0.46, mask: 0.38, sharp: true,
@@ -40,6 +47,12 @@ struct EffectSettings: Codable, Equatable {
         copy.verticalWidth = pixels(verticalWidth); copy.verticalGap = pixels(verticalGap)
         copy.glowRadius = glowRadius.isFinite ? min(48, max(2, glowRadius)) : 18
         copy.antiAliasing = bound(antiAliasing, 1)
+        copy.virtualLines = [224, 240, 256, 288, 480].contains(virtualLines) ? virtualLines : 240
+        func beam(_ v: Double, _ fallback: Double) -> Double { v.isFinite ? min(0.5, max(0.15, v)) : fallback }
+        copy.beamMin = beam(beamMin, 0.25)
+        copy.beamMax = max(copy.beamMin, beam(beamMax, 0.38))
+        copy.hdrMask = hdrMask.isFinite ? min(1, max(0, hdrMask)) : 1
+        copy.hdrPeakCap = hdrPeakCap.isFinite ? min(6, max(1, hdrPeakCap)) : 6
         return copy
     }
 }
@@ -61,7 +74,8 @@ struct EffectPreset: Codable, Identifiable, Equatable {
         EffectPreset(id: UUID(uuidString: "00000000-0000-0000-0000-000000000003")!, name: "그리드 27%", settings: EffectSettings(horizontal: 0.27, vertical: 0.27, sharp: true)),
         EffectPreset(id: UUID(uuidString: "00000000-0000-0000-0000-000000000004")!, name: "CRT · 기본", settings: .defaultCRT),
         EffectPreset(id: UUID(uuidString: "00000000-0000-0000-0000-000000000006")!, name: "CRT · 기본 (세로)", settings: .verticalCRT),
-        EffectPreset(id: UUID(uuidString: "00000000-0000-0000-0000-000000000005")!, name: "CRT · 선명하게", settings: EffectSettings(horizontal: 0.15, crt: true, curvature: 0.06, glow: 0.06, vignette: 0.15, mask: 0.1, sharp: true))
+        EffectPreset(id: UUID(uuidString: "00000000-0000-0000-0000-000000000005")!, name: "CRT · 선명하게", settings: EffectSettings(horizontal: 0.15, crt: true, curvature: 0.06, glow: 0.06, vignette: 0.15, mask: 0.1, sharp: true)),
+        EffectPreset(id: UUID(uuidString: "00000000-0000-0000-0000-000000000007")!, name: "CRT · HDR", settings: EffectSettings(crt: true, curvature: 0, glow: 0.18, vignette: 0.18, sharp: true, hdrCRT: true))
     ]
     init(defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -124,5 +138,12 @@ extension EffectSettings {
         horizontalGap = try c.decodeIfPresent(Double.self, forKey: .horizontalGap) ?? horizontalGap
         verticalWidth = try c.decodeIfPresent(Double.self, forKey: .verticalWidth) ?? verticalWidth
         verticalGap = try c.decodeIfPresent(Double.self, forKey: .verticalGap) ?? verticalGap
+        hdrCRT = try c.decodeIfPresent(Bool.self, forKey: .hdrCRT) ?? hdrCRT
+        virtualLines = try c.decodeIfPresent(Int.self, forKey: .virtualLines) ?? virtualLines
+        beamMin = try c.decodeIfPresent(Double.self, forKey: .beamMin) ?? beamMin
+        beamMax = try c.decodeIfPresent(Double.self, forKey: .beamMax) ?? beamMax
+        hdrMask = try c.decodeIfPresent(Double.self, forKey: .hdrMask) ?? hdrMask
+        hdrBGR = try c.decodeIfPresent(Bool.self, forKey: .hdrBGR) ?? hdrBGR
+        hdrPeakCap = try c.decodeIfPresent(Double.self, forKey: .hdrPeakCap) ?? hdrPeakCap
     }
 }

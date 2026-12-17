@@ -120,8 +120,13 @@ struct CaptureView: View {
     @State private var showSave = false
     @State private var showDelete = false
     @State private var presetName = ""
+    @State private var screenRevision = 0
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var useShader: Bool { model.renderer != nil && model.rendererError == nil }
+    private var hdrUnavailable: Bool {
+        _ = screenRevision
+        return (model.renderer?.view?.window?.screen?.maximumExtendedDynamicRangeColorComponentValue ?? 1) <= 1.1
+    }
 
     var body: some View {
         GeometryReader { geometry in
@@ -198,18 +203,44 @@ struct CaptureView: View {
                             Button("덮어쓰기") { effects.updateSelected() }.disabled(!effects.selectedIsCustom || !effects.modified)
                             Button("삭제") { showDelete = true }.disabled(!effects.selectedIsCustom)
                         }.font(AppFonts.font(26))
-                        amount("Horizontal Effect", value: $effects.settings.horizontal, limit: 0.5)
-                        pixels("가로 두께", value: $effects.settings.horizontalWidth)
-                        pixels("가로 간격", value: $effects.settings.horizontalGap)
-                        amount("Vertical Effect", value: $effects.settings.vertical, limit: 0.5)
-                        pixels("세로 두께", value: $effects.settings.verticalWidth)
-                        pixels("세로 간격", value: $effects.settings.verticalGap)
+                        if !(effects.settings.crt && effects.settings.hdrCRT) {
+                            amount("Horizontal Effect", value: $effects.settings.horizontal, limit: 0.5)
+                            pixels("가로 두께", value: $effects.settings.horizontalWidth)
+                            pixels("가로 간격", value: $effects.settings.horizontalGap)
+                            amount("Vertical Effect", value: $effects.settings.vertical, limit: 0.5)
+                            pixels("세로 두께", value: $effects.settings.verticalWidth)
+                            pixels("세로 간격", value: $effects.settings.verticalGap)
+                        }
                         HStack {
                             Toggle("CRT 효과", isOn: $effects.settings.crt)
                             Spacer()
                             Toggle("선명한 확대", isOn: $effects.settings.sharp)
                                 .help("Sharp-Shimmerless 기반 확대 필터. 캡처 영상보다 크게 표시할 때 적용되며, CRT 곡면에서는 기본 보간을 사용합니다.")
                         }.toggleStyle(.switch).frame(minHeight: 72).disabled(model.renderer == nil)
+                        if effects.settings.crt {
+                            Toggle("HDR CRT", isOn: $effects.settings.hdrCRT).toggleStyle(.switch)
+                            if effects.settings.hdrCRT {
+                                if hdrUnavailable { Text("HDR이 꺼져 있습니다").foregroundStyle(.orange) }
+                                row("가상 주사선") {
+                                    ClassicPicker(title: "가상 주사선", selection: $effects.settings.virtualLines,
+                                                  options: [224, 240, 256, 288, 480].map { ($0, "\($0)줄") }, enabled: true)
+                                }
+                                row("빔 최소 폭") {
+                                    Slider(value: $effects.settings.beamMin, in: 0.15...effects.settings.beamMax).accessibilityLabel("빔 최소 폭")
+                                    Text(effects.settings.beamMin.formatted(.number.precision(.fractionLength(2))))
+                                }
+                                row("빔 최대 폭") {
+                                    Slider(value: $effects.settings.beamMax, in: effects.settings.beamMin...0.5).accessibilityLabel("빔 최대 폭")
+                                    Text(effects.settings.beamMax.formatted(.number.precision(.fractionLength(2))))
+                                }
+                                amount("인광체 마스크", value: $effects.settings.hdrMask, limit: 1)
+                                Toggle("마스크 순서: \(effects.settings.hdrBGR ? "BGR" : "RGB")", isOn: $effects.settings.hdrBGR).toggleStyle(.switch)
+                                row("최대 밝기") {
+                                    Slider(value: $effects.settings.hdrPeakCap, in: 1...6, step: 0.1).accessibilityLabel("최대 밝기")
+                                    Text("\(effects.settings.hdrPeakCap.formatted(.number.precision(.fractionLength(1))))×")
+                                }
+                            }
+                        }
                         amount("영상 안티앨리어싱", value: $effects.settings.antiAliasing, limit: 1)
                             .help("게임 영상 전체를 부드럽게 처리합니다. 강도가 높을수록 미세한 무늬와 글자도 부드러워지며, 스캔라인과 RGB 마스크는 그대로 유지합니다.")
                         if effects.settings.crt {
@@ -222,7 +253,7 @@ struct CaptureView: View {
                                 }
                             }.help("밝은 영역 주변으로 퍼지는 범위입니다. 출력 화면 픽셀 기준이며, 블러의 약 3σ 반경입니다.")
                             amount("가장자리 음영", value: $effects.settings.vignette, limit: 0.7)
-                            amount("RGB 마스크", value: $effects.settings.mask, limit: 0.5)
+                            if !effects.settings.hdrCRT { amount("RGB 마스크", value: $effects.settings.mask, limit: 0.5) }
                         }
                         }.disabled(model.renderer == nil)
                         if let error = model.rendererError { Text(error).foregroundStyle(.red).font(AppFonts.font(24)) }
@@ -272,6 +303,8 @@ struct CaptureView: View {
             NSCursor.setHiddenUntilMouseMoves(false)
         }
         .onChange(of: effects.settings) { _, _ in if model.renderer != nil { model.rendererError = nil } }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didChangeScreenParametersNotification)) { _ in screenRevision += 1 }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didChangeScreenNotification)) { _ in screenRevision += 1 }
         .onDisappear { cursorTask?.cancel(); NSCursor.setHiddenUntilMouseMoves(false) }
         .alert("사용자 프리셋 저장", isPresented: $showSave) {
             TextField("프리셋 이름 (최대 60자)", text: $presetName)
